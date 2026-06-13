@@ -1,0 +1,32 @@
+---
+description: Passwall workspace and project overview; reduces need for AI to re-scan the repo every time
+alwaysApply: true
+---
+
+# Passwall Workspace Overview
+
+This workspace contains multiple repos for the **Passwall** product. High-level context:
+
+| Project | Folder | Tech | Purpose |
+|---------|--------|------|---------|
+| **Extension** | passwall-extension | Vue 3, Pinia, Manifest V3 | Browser extension (Chrome/Firefox) |
+| **Server** | passwall-server | Go, PostgreSQL, REST API | Backend API, auth, encryption |
+| **Vault** | passwall-vault | React 18, TypeScript, TanStack Router/Query, shadcn/ui, Tailwind | Main web app (vault UI) |
+| **Web** | passwall-web | Next.js, React, TypeScript | Marketing / landing / website |
+| **Mobile** | passwall-mobile | React Native, Expo, TypeScript | Mobile app + iOS autofill |
+| **Desktop** | passwall-desktop | Tauri 2 (Rust), React 19, TypeScript | Desktop app + OS keychain |
+| **Org** | passwall-org | Docs, nginx, business | Documentation, business plan, ops configs, Memory Bank |
+
+## Relationships
+
+- **Extension**, **Vault**, **Web**, **Mobile**, **Desktop** talk to **Server** via REST API.
+- **Vault** is the main management UI; Extension, Mobile, and Desktop sync with the same account.
+- **Org** holds Stripe, pricing, compliance, and technical security docs.
+
+## Memory Bank
+
+Cross-repo operating memory lives at `/Users/yakuter/projects/passwall/passwall-org/memory-bank/`. See the `memory-bank` rule: read `operations.md` + `decisions.md` before substantial work and update them after.
+
+## Project rules
+
+Each project has its own `.cursorrules` at repo root defining that project’s language, architecture, and security rules. Follow the relevant project’s rules when answering.

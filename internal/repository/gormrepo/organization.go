@@ -1,0 +1,350 @@
+package gormrepo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/passwall/passwall-server/internal/domain"
+	"github.com/passwall/passwall-server/internal/repository"
+	"gorm.io/gorm"
+)
+
+type organizationRepository struct {
+	db *gorm.DB
+}
+
+// NewOrganizationRepository creates a new organization repository
+func NewOrganizationRepository(db *gorm.DB) repository.OrganizationRepository {
+	return &organizationRepository{db: db}
+}
+
+func (r *organizationRepository) Create(ctx context.Context, org *domain.Organization) error {
+	if org.UUID == uuid.Nil {
+		org.UUID = uuid.New()
+	}
+
+	if org.PublicID == "" {
+		pid, err := domain.GeneratePublicID()
+		if err != nil {
+			return fmt.Errorf("generate public_id: %w", err)
+		}
+		org.PublicID = pid
+	}
+
+	return r.db.WithContext(ctx).Create(org).Error
+}
+
+func (r *organizationRepository) GetByID(ctx context.Context, id uint) (*domain.Organization, error) {
+	var org domain.Organization
+	err := r.db.WithContext(ctx).Where("id = ?", id).First(&org).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, repository.ErrNotFound
+		}
+		return nil, err
+	}
+	return &org, nil
+}
+
+func (r *organizationRepository) GetByUUID(ctx context.Context, uuidStr string) (*domain.Organization, error) {
+	var org domain.Organization
+	err := r.db.WithContext(ctx).Where("uuid = ?", uuidStr).First(&org).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, repository.ErrNotFound
+		}
+		return nil, err
+	}
+	return &org, nil
+}
+
+func (r *organizationRepository) GetByPublicID(ctx context.Context, publicID string) (*domain.Organization, error) {
+	var org domain.Organization
+	err := r.db.WithContext(ctx).Where("public_id = ?", publicID).First(&org).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, repository.ErrNotFound
+		}
+		return nil, err
+	}
+	return &org, nil
+}
+
+func (r *organizationRepository) List(ctx context.Context, filter repository.ListFilter) ([]*domain.Organization, *repository.ListResult, error) {
+	var orgs []*domain.Organization
+	var total int64
+
+	query := r.db.WithContext(ctx).Model(&domain.Organization{})
+
+	// Count total
+	if err := query.Count(&total).Error; err != nil {
+		return nil, nil, err
+	}
+
+	// Apply search filter (case-insensitive)
+	if filter.Search != "" {
+		searchPattern := "%" + filter.Search + "%"
+		query = query.Where(
+			"LOWER(name) LIKE LOWER(?) OR LOWER(COALESCE(billing_email, '')) LIKE LOWER(?)",
+			searchPattern, searchPattern,
+		)
+	}
+
+	// Count filtered
+	var filtered int64
+	if err := query.Count(&filtered).Error; err != nil {
+		return nil, nil, err
+	}
+
+	// Apply pagination
+	if filter.Limit > 0 {
+		query = query.Limit(filter.Limit)
+	}
+	if filter.Offset > 0 {
+		query = query.Offset(filter.Offset)
+	}
+
+	// Apply sorting
+	orderBy := "created_at DESC"
+	if filter.Sort != "" {
+		order := "ASC"
+		if filter.Order == "desc" {
+			order = "DESC"
+		}
+		orderBy = fmt.Sprintf("%s %s", filter.Sort, order)
+	}
+	query = query.Order(orderBy)
+
+	// Execute query
+	if err := query.Find(&orgs).Error; err != nil {
+		return nil, nil, err
+	}
+
+	result := &repository.ListResult{
+		Total:    total,
+		Filtered: filtered,
+	}
+
+	return orgs, result, nil
+}
+
+// GetDefaultByOwnerID returns the user's default (personal) organization where they are the owner.
+// Every user gets a default organization when they sign up (IsDefault=true).
+func (r *organizationRepository) GetDefaultByOwnerID(ctx context.Context, ownerUserID uint) (*domain.Organization, error) {
+	var org domain.Organization
+
+	// Default org is defined by organizations.is_default=true.
+	// Do NOT couple this to organization_users.role or organizations.created_by_user_id; both can be
+	// missing/legacy in migrated data.
+	err := r.db.WithContext(ctx).
+		Joins("JOIN organization_users ON organization_users.organization_id = organizations.id").
+		Where("organization_users.user_id = ?", ownerUserID).
+		Where("organization_users.status IN ?", []domain.OrganizationUserStatus{
+			domain.OrgUserStatusAccepted,
+			domain.OrgUserStatusConfirmed,
+		}).
+		Where("organizations.is_default = ?", true).
+		Where("organizations.is_active = ?", true).
+		First(&org).Error
+
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, repository.ErrNotFound
+		}
+		return nil, err
+	}
+
+	return &org, nil
+}
+
+func (r *organizationRepository) ListForUser(ctx context.Context, userID uint) ([]*domain.Organization, error) {
+	var orgs []*domain.Organization
+
+	err := r.db.WithContext(ctx).
+		Joins("JOIN organization_users ON organization_users.organization_id = organizations.id").
+		Where("organization_users.user_id = ? AND organization_users.status IN ?", userID, []domain.OrganizationUserStatus{
+			domain.OrgUserStatusAccepted,
+			domain.OrgUserStatusConfirmed,
+		}).
+		Where("organizations.is_active = ?", true).
+		Order("organizations.name ASC").
+		Find(&orgs).Error
+
+	if err != nil {
+		return nil, err
+	}
+
+	if len(orgs) == 0 {
+		return orgs, nil
+	}
+
+	// Batch-fetch user-specific wrapped org keys from organization_users.
+	// Each member has their own encrypted_org_key (org key wrapped with their User Key).
+	// The organizations table stores the owner's copy, which is wrong for non-owner members.
+	orgIDs := make([]uint, len(orgs))
+	for i, o := range orgs {
+		orgIDs[i] = o.ID
+	}
+
+	type orgKeyRow struct {
+		OrganizationID  uint   `gorm:"column:organization_id"`
+		EncryptedOrgKey string `gorm:"column:encrypted_org_key"`
+	}
+	var keys []orgKeyRow
+	if err := r.db.WithContext(ctx).
+		Table("organization_users").
+		Select("organization_id, encrypted_org_key").
+		Where("user_id = ? AND organization_id IN ?", userID, orgIDs).
+		Find(&keys).Error; err != nil {
+		return nil, fmt.Errorf("failed to fetch user org keys: %w", err)
+	}
+
+	keyByOrg := make(map[uint]string, len(keys))
+	for _, k := range keys {
+		keyByOrg[k.OrganizationID] = k.EncryptedOrgKey
+	}
+	for _, org := range orgs {
+		if key, ok := keyByOrg[org.ID]; ok {
+			org.EncryptedOrgKey = key
+		}
+	}
+
+	return orgs, nil
+}
+
+func (r *organizationRepository) Update(ctx context.Context, org *domain.Organization) error {
+	return r.db.WithContext(ctx).Save(org).Error
+}
+
+func (r *organizationRepository) Delete(ctx context.Context, id uint) error {
+	// Personal Vault organizations are never deletable (by any flow).
+	var org domain.Organization
+	if err := r.db.WithContext(ctx).
+		Select("id", "is_personal").
+		Where("id = ?", id).
+		First(&org).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return repository.ErrNotFound
+		}
+		return err
+	}
+	if org.IsPersonal {
+		return repository.ErrForbidden
+	}
+
+	// Purge organization data, but DO NOT delete organization row.
+	// We keep the org record to preserve billing/subscription history and auditability.
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Items first (may reference collections)
+		if err := tx.Unscoped().
+			Where("organization_id = ?", id).
+			Delete(&domain.OrganizationItem{}).Error; err != nil {
+			return err
+		}
+
+		// Invitations that reference the org (cleanup)
+		if err := tx.Where("organization_id = ?", id).
+			Delete(&domain.Invitation{}).Error; err != nil {
+			return err
+		}
+
+		// Collection access tables (be robust even if FKs aren't cascading in older schemas)
+		if err := tx.Exec(`
+DELETE FROM collection_users
+WHERE collection_id IN (SELECT id FROM collections WHERE organization_id = ?)
+`, id).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec(`
+DELETE FROM collection_teams
+WHERE collection_id IN (SELECT id FROM collections WHERE organization_id = ?)
+   OR team_id IN (SELECT id FROM teams WHERE organization_id = ?)
+`, id, id).Error; err != nil {
+			return err
+		}
+
+		// Team memberships (robust cleanup)
+		if err := tx.Exec(`
+DELETE FROM team_users
+WHERE team_id IN (SELECT id FROM teams WHERE organization_id = ?)
+   OR organization_user_id IN (SELECT id FROM organization_users WHERE organization_id = ?)
+`, id, id).Error; err != nil {
+			return err
+		}
+
+		// Delete teams & collections (hard)
+		if err := tx.Unscoped().
+			Where("organization_id = ?", id).
+			Delete(&domain.Team{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().
+			Where("organization_id = ?", id).
+			Delete(&domain.Collection{}).Error; err != nil {
+			return err
+		}
+
+		// Remove org memberships (hard)
+		if err := tx.Unscoped().
+			Where("organization_id = ?", id).
+			Delete(&domain.OrganizationUser{}).Error; err != nil {
+			return err
+		}
+
+		// Mark organization as deleted/inactive (keep row)
+		now := time.Now()
+		return tx.Model(&domain.Organization{}).
+			Where("id = ?", id).
+			Updates(map[string]any{
+				"status":     domain.OrgStatusDeleted,
+				"is_active":  false,
+				"deleted_at": &now,
+			}).Error
+	})
+}
+
+func (r *organizationRepository) GetMemberCount(ctx context.Context, orgID uint) (int, error) {
+	var count int64
+	err := r.db.WithContext(ctx).
+		Model(&domain.OrganizationUser{}).
+		Where("organization_id = ? AND status IN ?", orgID, []domain.OrganizationUserStatus{
+			domain.OrgUserStatusAccepted,
+			domain.OrgUserStatusConfirmed,
+		}).
+		Count(&count).Error
+
+	return int(count), err
+}
+
+func (r *organizationRepository) GetTeamCount(ctx context.Context, orgID uint) (int, error) {
+	var count int64
+	err := r.db.WithContext(ctx).
+		Model(&domain.Team{}).
+		Where("organization_id = ? AND is_default = false", orgID).
+		Count(&count).Error
+
+	return int(count), err
+}
+
+func (r *organizationRepository) GetCollectionCount(ctx context.Context, orgID uint) (int, error) {
+	var count int64
+	err := r.db.WithContext(ctx).
+		Model(&domain.Collection{}).
+		Where("organization_id = ? AND deleted_at IS NULL AND is_default = false", orgID).
+		Count(&count).Error
+
+	return int(count), err
+}
+
+func (r *organizationRepository) GetItemCount(ctx context.Context, orgID uint) (int, error) {
+	var count int64
+	err := r.db.WithContext(ctx).
+		Model(&domain.OrganizationItem{}).
+		Where("organization_id = ? AND deleted_at IS NULL", orgID).
+		Count(&count).Error
+
+	return int(count), err
+}
