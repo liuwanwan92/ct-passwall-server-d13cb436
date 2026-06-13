@@ -546,16 +546,55 @@ func (s *subscriptionService) HandlePaymentFailed(ctx context.Context, stripeSub
 	return s.subRepo.Update(ctx, sub)
 }
 
-// ExpireSubscription expires a subscription
+// ExpireSubscription expires a subscription.
+// It re-checks eligibility after loading to prevent stale-list races where a
+// concurrent payment success has already moved the subscription back to active.
 func (s *subscriptionService) ExpireSubscription(ctx context.Context, subID uint) error {
 	sub, err := s.subRepo.GetByID(ctx, subID)
 	if err != nil {
 		return fmt.Errorf("failed to get subscription: %w", err)
 	}
 
+	priorState := sub.State
+
+	// Guard: only expire subscriptions that still qualify.
+	// A concurrent HandlePaymentSuccess may have transitioned this to active
+	// between the time it appeared in a ListXxxExpired() result and now.
+	if sub.State == domain.SubStateActive || sub.State == domain.SubStateTrialing {
+		s.logger.Info("subscription.expire skipped: state no longer qualifies",
+			"subscription_id", subID,
+			"state_at_check", priorState,
+			"reason", "concurrent_state_advance",
+		)
+		return nil
+	}
+
+	if sub.State == domain.SubStateExpired {
+		s.logger.Info("subscription.expire skipped: already expired",
+			"subscription_id", subID,
+		)
+		return nil
+	}
+
+	if !sub.ShouldExpire() {
+		s.logger.Info("subscription.expire skipped: ShouldExpire=false",
+			"subscription_id", subID,
+			"state", sub.State,
+			"grace_period_ends_at", sub.GracePeriodEndsAt,
+			"renew_at", sub.RenewAt,
+		)
+		return nil
+	}
+
 	now := time.Now()
 	sub.State = domain.SubStateExpired
 	sub.EndedAt = &now
+
+	s.logger.Info("subscription.expire executing",
+		"subscription_id", subID,
+		"prior_state", priorState,
+		"org_id", sub.OrganizationID,
+	)
 
 	// Send notification email
 	if s.emailService != nil {
@@ -567,41 +606,65 @@ func (s *subscriptionService) ExpireSubscription(ctx context.Context, subID uint
 	return s.subRepo.Update(ctx, sub)
 }
 
-// CheckExpiredSubscriptions checks and expires subscriptions that should be expired
+// CheckExpiredSubscriptions checks and expires subscriptions that should be expired.
+// Each candidate is re-validated inside ExpireSubscription to prevent stale-list races.
 func (s *subscriptionService) CheckExpiredSubscriptions(ctx context.Context) error {
-	// Find past_due subscriptions with expired grace periods
 	pastDueSubs, err := s.subRepo.ListPastDueExpired(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to list past due subscriptions: %w", err)
 	}
 
+	s.logger.Info("subscription.check_expired: past_due candidates",
+		"count", len(pastDueSubs),
+	)
 	for _, sub := range pastDueSubs {
 		if err := s.ExpireSubscription(ctx, sub.ID); err != nil {
-			// Log error but continue processing others
+			s.logger.Error("subscription.check_expired: expire failed",
+				"subscription_id", sub.ID,
+				"org_id", sub.OrganizationID,
+				"state_at_list", sub.State,
+				"error", err,
+			)
 			continue
 		}
 	}
 
-	// Find canceled subscriptions with expired periods
 	canceledSubs, err := s.subRepo.ListCanceledExpired(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to list canceled subscriptions: %w", err)
 	}
 
+	s.logger.Info("subscription.check_expired: canceled candidates",
+		"count", len(canceledSubs),
+	)
 	for _, sub := range canceledSubs {
 		if err := s.ExpireSubscription(ctx, sub.ID); err != nil {
-			// Log error but continue processing others
+			s.logger.Error("subscription.check_expired: expire failed",
+				"subscription_id", sub.ID,
+				"org_id", sub.OrganizationID,
+				"state_at_list", sub.State,
+				"error", err,
+			)
 			continue
 		}
 	}
 
-	// Find manual active/trialing subscriptions where end date passed
 	manualSubs, err := s.subRepo.ListManualExpired(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to list manual expired subscriptions: %w", err)
 	}
+
+	s.logger.Info("subscription.check_expired: manual candidates",
+		"count", len(manualSubs),
+	)
 	for _, sub := range manualSubs {
 		if err := s.ExpireSubscription(ctx, sub.ID); err != nil {
+			s.logger.Error("subscription.check_expired: expire failed",
+				"subscription_id", sub.ID,
+				"org_id", sub.OrganizationID,
+				"state_at_list", sub.State,
+				"error", err,
+			)
 			continue
 		}
 	}
