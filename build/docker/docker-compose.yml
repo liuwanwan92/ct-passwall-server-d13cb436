@@ -1,0 +1,42 @@
+services:
+  postgres:
+    image: postgres:alpine
+    restart: on-failure
+    environment:
+      - POSTGRES_DB=passwall
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=password
+    ports:
+      - 5432:5432
+    volumes:
+      - ./postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  passwall-server:
+    container_name: passwall-server
+    image: passwall/passwall-server:latest
+    restart: always
+    environment:
+      - PW_DB_NAME=passwall
+      - PW_DB_USERNAME=postgres
+      - PW_DB_PASSWORD=password
+      - PW_DB_HOST=postgres
+      - PW_DB_PORT=5432
+      - PW_DB_LOG_MODE=false
+      - PW_DB_SSL_MODE=disable
+    build:
+      context: ../..
+      dockerfile: build/docker/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - 3625:3625
+    volumes:
+      - ./config.yml:/app/config.yml
+      - ./passwall-server.log:/app/passwall-server.log
